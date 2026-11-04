@@ -69,3 +69,37 @@ Upload URL принимаются только из ответа авториз�
 Нет нативных голосовых/видеозвонков, синхронизации правок и удаления, общего UI для нескольких пользователей, локального Bot API сервера, OAuth-регистратора, автоматической установки обновлений, автоматического переноса тем из telemax и универсальной миграции схемы.
 
 Нет отдельной команды «подтвердить uncertain доставленным и ввести правильный remote ID». Неопределённый результат без повтора требует ручной диагностики базы при остановленном сервисе. Не заявляется, что это полнофункциональная production-платформа с завершённым управлением всеми отказами. Текущая версия предназначена для проверенного запуска на одном аккаунте после приёмочных тестов.
+
+
+## Queue state machine and recovery (0.1.4)
+
+`effect` is a durable **in-flight crash marker**, not a permanent proof of delivery.
+A running job has `effect=0` before external effect is possible, and `effect=1`
+after persisting intent and before the external call. Startup `recover()` only
+changes jobs still in `running`:
+
+- `running/effect=0` → `pending` (safe replay);
+- `running/effect=1` → `uncertain` (no automatic replay);
+- `uncertain`, `dead`, `done`, `suppressed` → unchanged.
+
+`finish()` resets `effect` after a terminal/held transition; `state` is then
+authoritative. The retry operation is explicitly manual: only `dead` and
+`uncertain` are accepted, with `force` mandatory for `uncertain`. This is not a
+strictly exactly-once system, because Telegram and VK can accept an effect and
+lose the response. VK `messages.send` uses a persistent `random_id` to reduce
+repeated sends, but it does not justify unattended retry of uncertain work.
+
+Recovery is idempotent and returns counts for logging. All transitions are
+tracked with `event=job_transition` / `event=queue_recovery` log records that
+omit message content and credentials.
+
+### VK Long Poll error 38
+
+For `VKError(38, "messages.getLongPollHistory")` only, the polling loop
+preserves the persisted `vk_cursor.pts`, records the time of the incident in
+SQLite meta, and retries after 15, 30, 60, ... up to 900 seconds. This does
+**not** call `/resync`, which would replace `pts` and could skip a gap. On the
+next successful response, ingest of the events and advancement of the cursor
+remain in the same transaction as before; then the incident marker is cleared
+and one recovery notice is queued. Other permanent errors still pause polling.
+If VK later returns error 907, the existing gap recovery path is unchanged.

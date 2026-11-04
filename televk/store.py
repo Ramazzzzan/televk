@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import sqlite3
 import time
@@ -11,6 +12,7 @@ from typing import Iterator
 from .common import Permanent, dumps
 
 SCHEMA = "1"
+LOG = logging.getLogger("televk.store")
 
 
 class Store:
@@ -165,10 +167,32 @@ class Store:
             self.db.execute("INSERT INTO echoes(peer,random_id,created) VALUES(?,?,?)", (peer, rid, now))
         return cur.lastrowid
 
-    def recover(self) -> None:
+    def recover(self) -> dict[str, int]:
+        """Recover only running work. An uncertain external effect is never auto-retried.
+
+        effect is a durable in-flight crash marker, NOT historical delivery status.
+        Once state is done/dead/uncertain/suppressed, state is authoritative.
+        """
         with self.tx():
+            interrupted = [dict(row) for row in self.db.execute(
+                "SELECT id,kind,effect FROM jobs WHERE state='running'"
+            )]
+            creating = self.db.execute(
+                "SELECT COUNT(*) FROM routes WHERE topic_state='creating'"
+            ).fetchone()[0]
             self.db.execute("UPDATE jobs SET state=CASE WHEN effect=1 THEN 'uncertain' ELSE 'pending' END, error='Process interrupted', updated=? WHERE state='running'", (time.time(),))
             self.db.execute("UPDATE routes SET topic_state='uncertain' WHERE topic_state='creating'")
+        for row in interrupted:
+            target = "uncertain" if row["effect"] == 1 else "pending"
+            LOG.warning(
+                "event=job_transition job_id=%s kind=%s from_state=running to_state=%s reason=crash_recovery external_effect_possible=%s",
+                row["id"], row["kind"], target, row["effect"] == 1,
+            )
+        return {
+            "running_to_pending": sum(row["effect"] != 1 for row in interrupted),
+            "running_to_uncertain": sum(row["effect"] == 1 for row in interrupted),
+            "topics_to_uncertain": int(creating),
+        }
 
     def claim(self):
         with self.tx():
@@ -179,16 +203,27 @@ class Store:
               ORDER BY j.priority,j.id LIMIT 1""", (time.time(),)).fetchone()
             if row:
                 self.db.execute("UPDATE jobs SET state='running',tries=tries+1,updated=? WHERE id=?", (time.time(), row["id"]))
-            return dict(row) if row else None
+        if row:
+            LOG.info("event=job_transition job_id=%s kind=%s from_state=pending to_state=running reason=claim external_effect_possible=false", row["id"], row["kind"])
+        return dict(row) if row else None
 
     def effect(self, jid: int, value: bool = True) -> None:
+        """Persist intention before potential externally visible effect."""
         self.db.execute("UPDATE jobs SET effect=?,updated=? WHERE id=?", (int(value), time.time(), jid))
+        LOG.info("event=effect_marker job_id=%s value=%s", jid, bool(value))
 
     def payload(self, jid: int, data: dict) -> None:
         self.db.execute("UPDATE jobs SET payload=?,updated=? WHERE id=?", (dumps(data), time.time(), jid))
 
     def finish(self, jid: int, state: str = "done", error: str = "", delay: float = 0) -> None:
+        row = self.db.execute("SELECT state,kind,effect FROM jobs WHERE id=?", (jid,)).fetchone()
         self.db.execute("UPDATE jobs SET state=?,effect=0,error=?,next_at=?,updated=? WHERE id=?", (state, error[:500], time.time() + delay, time.time(), jid))
+        if row:
+            LOG.info(
+                "event=job_transition job_id=%s kind=%s from_state=%s to_state=%s reason=finish external_effect_possible=%s",
+                jid, row["kind"], row["state"], state,
+                bool(row["effect"] or state == "uncertain"),
+            )
 
     def link(self, tg: int, peer: int, mid: int, cmid: int, incoming: bool = False) -> None:
         self.db.execute("INSERT INTO links VALUES(?,?,?,?,?,?) ON CONFLICT(tg) DO UPDATE SET mid=excluded.mid,cmid=excluded.cmid", (tg, peer, mid, cmid, int(incoming), time.time()))
@@ -204,14 +239,25 @@ class Store:
         return bool(self.db.execute("SELECT 1 FROM echoes WHERE peer=? AND ((?>0 AND random_id=?) OR (?>0 AND mid=?))", (peer, rid, rid, mid, mid)).fetchone())
 
     def retry(self, jid: int, force: bool = False) -> str:
-        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-        if not row or row["state"] not in {"dead", "uncertain"}:
-            raise Permanent("No failed job with this ID")
-        if row["state"] == "uncertain" and not force:
-            raise Permanent("Result unknown: check delivery first, then /retry_dlq ID force")
+        # Validate AND update under the same IMMEDIATE SQLite transaction.
         with self.tx():
-            self.db.execute("UPDATE jobs SET state='pending',effect=0,tries=0,error='',next_at=0,created=?,updated=? WHERE id=?", (time.time(), time.time(), jid))
-            # Keep random_id and already-completed parts unchanged.
+            row = self.db.execute("SELECT state,kind FROM jobs WHERE id=?", (jid,)).fetchone()
+            if not row or row["state"] not in {"dead", "uncertain"}:
+                raise Permanent("No failed job with this ID")
+            if row["state"] == "uncertain" and not force:
+                raise Permanent("Result unknown: check delivery first, then /retry_dlq ID force")
+            now = time.time()
+            cur = self.db.execute(
+                "UPDATE jobs SET state='pending',effect=0,tries=0,error='',next_at=0,created=?,updated=? WHERE id=? AND state=?",
+                (now, now, jid, row["state"]),
+            )
+            if cur.rowcount != 1:
+                raise Permanent("Failed job state changed during retry")
+            # Preserve random_id and already-completed parts unchanged.
+        LOG.warning(
+            "event=job_transition job_id=%s kind=%s from_state=%s to_state=pending reason=manual_retry force=%s external_effect_possible=%s",
+            jid, row["kind"], row["state"], bool(force), row["state"] == "uncertain",
+        )
         return "Retry scheduled; already-delivered parts are not replayed."
 
     def clear_dlq(self) -> int:
@@ -225,6 +271,7 @@ class Store:
                 "WHERE state IN ('dead','uncertain')",
                 (time.time(),),
             )
+        LOG.info("event=dlq_clear dismissed=%s reason=operator_command", count)
         return int(count)
 
     def backlog(self) -> int:

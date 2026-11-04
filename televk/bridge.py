@@ -181,6 +181,7 @@ class Bridge:
         return {**message, **full} if full else message
 
     async def poll_vk(self) -> None:
+        vk38_failures = 0
         while not self.stop.is_set():
             try:
                 if self.s.get("vk_paused"):
@@ -198,11 +199,38 @@ class Bridge:
                 items, updated = self.validate_changes(response, cursor)
                 hydrated = [await self.hydrate_vk_message(message) for message in items]
                 self.s.ingest_vk_batch(hydrated, updated, response)
+                vk38_failures = 0
+                first_failure = self.s.get("vk_longpoll_38_since")
+                if first_failure is not None:
+                    elapsed = max(0, int(time.time() - float(first_failure)))
+                    with self.s.tx():
+                        self.s.set("vk_longpoll_38_since", None)
+                        self.s.set("vk_last_error", None)
+                        self.notify("vk-longpoll-38-recovered:" + str(time.time_ns()),
+                                    f"VK Long Poll восстановлен после {elapsed} с. Чтение продолжено с сохранённого курсора.")
+                    LOG.info("event=vk_longpoll_recovered error_code=38 downtime_seconds=%s cursor_preserved=true", elapsed)
                 if not response.get("more"):
                     await asyncio.sleep(self.c.VK_POLL_SECONDS)
             except VKError as exc:
                 if exc.code == 907:
+                    # Unlike 38, an expired cursor requires the existing history-gap recovery.
+                    # Close any previous 38 incident; do not claim the old pts survived resync.
+                    self.s.set("vk_longpoll_38_since", None)
+                    vk38_failures = 0
                     await self.resync("VK cursor expired (907)")
+                elif exc.code == 38 and exc.method == "messages.getLongPollHistory":
+                    # VK may briefly report Unknown application. Never advance pts,
+                    # never resync, and never permanently pause on this transient error.
+                    self.s.set("vk_last_error", str(exc))
+                    if self.s.get("vk_longpoll_38_since") is None:
+                        with self.s.tx():
+                            self.s.set("vk_longpoll_38_since", time.time())
+                            self.notify("vk-longpoll-38-paused:" + str(time.time_ns()),
+                                        "VK Long Poll: ошибка 38. Повторяю чтение с прежнего pts; сообщения и курсор сохранены.")
+                    delay = min(15 * 2 ** min(vk38_failures, 6), 900)
+                    vk38_failures += 1
+                    LOG.warning("event=vk_longpoll_retry error_code=38 attempt=%s delay_seconds=%s cursor_preserved=true", vk38_failures, delay)
+                    await asyncio.sleep(delay)
                 else:
                     self.s.set("vk_paused", str(exc))
                     self.notify("vk-pause:" + str(time.time_ns()), str(exc) + ". Чтение VK приостановлено; см. /status и руководство.")
@@ -659,19 +687,19 @@ class Bridge:
                     self.s.finish(job["id"])
             except Retry as exc:
                 if job["tries"] >= 12 or time.time() - job["created"] > 86400:
-                    self.failed(job, "dead", str(exc))
+                    self.failed(job, "dead", str(exc), error_type=type(exc).__name__)
                 else:
                     self.s.finish(job["id"], "pending", str(exc), max(exc.delay, min(300, 2 ** min(job["tries"], 8))))
             except Uncertain as exc:
-                self.failed(job, "uncertain", str(exc))
+                self.failed(job, "uncertain", str(exc), error_type=type(exc).__name__)
             except Permanent as exc:
                 if isinstance(exc, AccessDenied):
                     self.s.set("vk_paused", str(exc))
-                self.failed(job, "dead", str(exc))
+                self.failed(job, "dead", str(exc), error_type=type(exc).__name__)
             # Unexpected exceptions, cancellation and storage failures escape.
             # A restart preserves effect=1 as uncertain rather than resending.
 
-    def failed(self, job: dict, state: str, error: str) -> None:
+    def failed(self, job: dict, state: str, error: str, *, error_type: str = "unknown") -> None:
         with self.s.tx():
             self.s.finish(job["id"], state, error)
             if job["kind"] != "notice":
@@ -684,7 +712,10 @@ class Bridge:
                 else:
                     text += f"После исправления: /retry_dlq {job['id']}. Остальные части сообщения не повторяются."
                 self.notify(f"failure:{job['id']}:{job['tries']}", text, thread or 0)
-        LOG.warning("Job %s %s: %s", job["id"], state, error)
+        LOG.warning(
+            "event=job_failure job_id=%s kind=%s from_state=running to_state=%s error_type=%s external_effect_possible=%s",
+            job["id"], job["kind"], state, error_type, state == "uncertain",
+        )
 
     async def heartbeat(self) -> None:
         while not self.stop.is_set():
@@ -715,7 +746,11 @@ class Bridge:
         check = await self.preflight()
         if not check["write_probe_ok"]:
             raise Permanent("Run `python -m televk --config config.json probe --send-test` before starting the bridge")
-        self.s.recover()
+        recovery = self.s.recover()
+        LOG.info(
+            "event=queue_recovery running_to_pending=%s running_to_uncertain=%s topics_to_uncertain=%s",
+            recovery["running_to_pending"], recovery["running_to_uncertain"], recovery["topics_to_uncertain"],
+        )
         self.s.set("vk_paused", None)
         # No concurrent process is allowed (CLI flock); leftovers are disposable.
         for p in self.media_dir.iterdir():

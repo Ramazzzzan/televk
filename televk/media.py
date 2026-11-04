@@ -98,7 +98,8 @@ async def download_public(url: str, dest: Path, limit: int, min_free: int) -> No
                 "--proxy", "", "--noproxy", "*", "--proto", "=https", "--globoff",
                 "--connect-timeout", "15", "--max-time", "180", "--max-filesize", str(limit),
                 "--dump-header", header_name, "--header", "Accept-Encoding: identity",
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, env=subprocess_env())
             proc.stdin.write(config.encode())
             await proc.stdin.drain()
             proc.stdin.close()
@@ -132,10 +133,10 @@ async def download_public(url: str, dest: Path, limit: int, min_free: int) -> No
                 continue
             if status == 63 or int(values.get("content-length", "0")) > limit:
                 raise Permanent("Attachment exceeds MAX_FILE_MB")
-            if status or code >= 500 or code == 429:
-                raise Retry("Media download interrupted or server temporarily unavailable")
             if code in {401, 403, 404, 410}:
                 raise Permanent(f"Attachment no longer accessible (HTTP {code})")
+            if status or code >= 500 or code == 429:
+                raise Retry("Media download interrupted or server temporarily unavailable")
             if code != 200:
                 raise Permanent(f"Unexpected attachment response (HTTP {code})")
             if "content-length" in values and int(values["content-length"]) != size:
