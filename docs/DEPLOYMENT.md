@@ -141,6 +141,12 @@ sudo -u televk .venv/bin/python -m televk --config /etc/televk/config.json init
 
 Прокси независимы: `TG_PROXY` для Telegram, `VK_PROXY` для VK API; текущая реализация `/updates` использует тот HTTPX-клиент, который уже создан для VK, поэтому GitHub-проверки идут через тот же `VK_PROXY`, если он задан. Внешние переменные `HTTP_PROXY`/`HTTPS_PROXY` игнорируются. **Скачивание VK-вложений выполняется напрямую через curl с закреплённым проверенным IP**, а не через `VK_PROXY`. Если на сервере CDN доступны только через прокси, это отдельное ограничение этой версии: включать обход защиты не следует. Загрузка документов из Telegram в VK идёт по `VK_PROXY` через HTTPX.
 
+
+
+### HTPC: раздельные маршруты для Telegram и VK
+
+В рабочем `/etc/televk/config.json` для HTPC задайте `"TG_PROXY": "socks5h://127.0.0.1:11080"` и `"VK_PROXY": ""`. Адрес `127.0.0.1:11080` — локальный SOCKS5-мост в namespace `wan3` к USB-карте `192.168.88.20`; он нужен **только Telegram HTTPX-клиенту**. VK API, медиа VK и GitHub /updates остаются в основной сети WAN1 (настроено `VK_PROXY=""`). Не запускайте всю `televk.service` внутри `wan3`: это перенаправило бы и VK. Проверьте `sudo systemctl is-active htpc-tg-wan3-backend.service htpc-tg-wan3-forward.socket`, после правки выполните `sudo systemctl restart televk.service` и проверку `check`/сообщения. Локальная конфигурация с токенами в Git не публикуется.
+
 ## 5. Проверки до запуска
 
 ```bash

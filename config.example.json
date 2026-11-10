@@ -4,7 +4,7 @@
   "TG_BOT_TOKEN_FILE": "secrets/telegram.token",
   "VK_ACCESS_TOKEN_FILE": "secrets/vk.token",
   "STATE_DIR": "state",
-  "TG_PROXY": "",
+  "TG_PROXY": "socks5h://127.0.0.1:11080",
   "VK_PROXY": "",
   "VK_API_VERSION": "5.199",
   "VK_POLL_SECONDS": 2.0,
