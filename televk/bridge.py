@@ -70,6 +70,31 @@ class Bridge:
         for i, part in enumerate(split_text(text)):
             self.s.add_job(f"notice:{key}:{i}", "notice", {"text": part, "thread": thread, "reply_tg": reply_tg},
                            lane=f"notice:{key}", priority=priority)
+        # HTPC_APP_EVENTS_V1: selected operational signals, never command replies
+        # or chat text. Telegram context/actions stay unchanged during this pilot.
+        if os.environ.get("HTPC_APP_EVENTS") == "1" and not reply_tg and key.split(":", 1)[0] in {
+            "vk-longpoll-38-paused", "vk-longpoll-38-recovered", "vk-pause",
+            "failure", "recovered-uncertain", "updates",
+        }:
+            try:
+                import importlib.util
+                import stat
+                module = getattr(self, "_htpc_event_client", None)
+                if module is None:
+                    path = Path("/usr/local/libexec/htpc-app-events.py")
+                    st = path.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                        raise RuntimeError("Unsafe local event client")
+                    spec = importlib.util.spec_from_file_location("_televk_htpc_events", path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    if module.VERSION != "1.1.0":
+                        raise RuntimeError("Unsupported local event client")
+                    self._htpc_event_client = module
+                # Local SQLite only, bounded busy wait; no socket/network in app txn.
+                module.televk_notice(key)
+            except Exception as exc:
+                LOG.warning("Operational outbox unavailable (%s); original Telegram notice retained", type(exc).__name__)
 
     def capacity(self, *, queue: bool = True) -> None:
         disk_check(self.c.state, self.c.MIN_FREE_MB * 1024**2)
