@@ -116,6 +116,82 @@ class StoreCrashTests(unittest.TestCase):
         self.assertEqual(self.row(second)["state"], "pending")
         self.assertIsNone(self.store.claim())
 
+    def test_uncertain_inbound_all_lanes_are_nonblocking(self):
+        for kind, lane in (("tg_text", "live_text"), ("tg_file", "live_media"),
+                           ("tg_text", "archive_text"), ("tg_file", "archive_media")):
+            with self.subTest(lane=lane):
+                first = self.store.add_job("first-" + lane, kind, {}, peer=42, lane=lane)
+                second = self.store.add_job("second-" + lane, kind, {}, peer=42, lane=lane)
+                self.assertEqual(self.store.claim()["id"], first)
+                self.store.effect(first)
+                self.store.finish(first, "uncertain", "transport lost")
+                self.assertEqual(self.store.claim()["id"], second)
+                self.store.finish(second)
+                self.assertEqual(self.row(first)["state"], "uncertain")
+                self.assertEqual(self.row(first)["tries"], 1)
+
+    def test_inbound_running_still_prevents_overtaking(self):
+        a = self.store.add_job("first", "tg_text", {}, peer=43, lane="live_text")
+        b = self.store.add_job("second", "tg_text", {}, peer=43, lane="live_text")
+        self.assertEqual(self.store.claim()["id"], a)
+        self.assertIsNone(self.store.claim())
+        self.store.finish(a, "uncertain")
+        self.assertEqual(self.store.claim()["id"], b)
+
+    def test_outbound_uncertain_hold_and_individual_dismiss(self):
+        a = self.store.add_job("out-first", "vk_send", {}, peer=54, lane="vk_out")
+        b = self.store.add_job("out-second", "vk_send", {}, peer=54, lane="vk_out")
+        self.assertEqual(self.store.claim()["id"], a)
+        self.store.finish(a, "uncertain", "response lost")
+        self.assertIsNone(self.store.claim())
+        with self.assertRaises(Permanent):
+            self.store.dismiss_job(b)
+        self.assertIn("without replay", self.store.dismiss_job(a))
+        self.assertEqual(self.row(a)["state"], "suppressed")
+        self.assertEqual(self.store.claim()["id"], b)
+        with self.assertRaises(Permanent):
+            self.store.dismiss_job(a)
+
+    def test_stalled_live_queue_and_confirmed_delivery_metric(self):
+        a = self.store.add_job("slow", "tg_text", {}, peer=60, lane="live_text")
+        self.store.db.execute("UPDATE jobs SET created=created-10000 WHERE id=?", (a,))
+        self.assertTrue(self.store.queue_health()["degraded"])
+        self.assertIn("Queue degraded: yes", self.store.status())
+        self.assertEqual(self.store.claim()["id"], a)
+        self.store.finish(a)
+        self.assertFalse(self.store.queue_health()["degraded"])
+        self.assertIsInstance(self.store.get("vk_tg_last_delivered"), float)
+
+    def test_running_stall_and_held_outbound_reported(self):
+        a = self.store.add_job("slow-running", "tg_file", {}, peer=61, lane="live_media")
+        self.store.claim()
+        self.store.db.execute("UPDATE jobs SET updated=updated-10000 WHERE id=?", (a,))
+        self.assertEqual(self.store.queue_health()["stale_running"], 1)
+        self.store.finish(a)
+        a = self.store.add_job("out-a", "vk_send", {}, peer=62, lane="vk_out")
+        b = self.store.add_job("out-b", "vk_send", {}, peer=62, lane="vk_out")
+        self.store.finish(a, "uncertain")
+        self.store.db.execute("UPDATE jobs SET created=created-10000 WHERE id=?", (b,))
+        self.assertEqual(self.store.queue_health()["held_outbound"], 1)
+        self.assertTrue(self.store.queue_health()["degraded"])
+
+    def test_health_incident_emitted_once_on_each_transition(self):
+        from televk.common import Config
+        c = Config(7, -100123, "unused.tg", "unused.vk", _base=Path(self.temp.name), MIN_FREE_MB=1)
+        bridge = Bridge(c, self.store, Mock(), Mock())
+        bridge.notify = Mock()
+        a = self.store.add_job("stale", "tg_text", {}, peer=63, lane="live_text")
+        self.store.db.execute("UPDATE jobs SET created=created-10000 WHERE id=?", (a,))
+        bridge.check_queue_health()
+        bridge.check_queue_health()
+        self.assertEqual(bridge.notify.call_count, 1)
+        self.assertTrue(self.store.get("queue_degraded"))
+        self.store.finish(a)
+        bridge.check_queue_health()
+        bridge.check_queue_health()
+        self.assertEqual(bridge.notify.call_count, 2)
+        self.assertFalse(self.store.get("queue_degraded"))
+
     def test_recovery_returns_topic_counts_only_once(self):
         self.store.ensure_route(7)
         self.store.db.execute("UPDATE routes SET topic_state='creating' WHERE peer=7")

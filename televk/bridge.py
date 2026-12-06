@@ -33,6 +33,7 @@ HELP = """TeleVK — VK ↔ Telegram
 /mute [THREAD_ID] | /unmute [THREAD_ID] | /muted
 /dlq — последние ошибки и неопределённые отправки
 /retry_dlq ID [force] — повтор; force может создать дубликат
+/dismiss_dlq ID — закрыть одну проверенную ошибку без повтора
 /clear_dlq — убрать все dead/uncertain из DLQ без повтора
 /updates — проверить версии компонентов, ничего не устанавливать
 /resync — сверить сообщения после последнего успешного чтения
@@ -74,7 +75,7 @@ class Bridge:
         # or chat text. Telegram context/actions stay unchanged during this pilot.
         if os.environ.get("HTPC_APP_EVENTS") == "1" and not reply_tg and key.split(":", 1)[0] in {
             "vk-longpoll-38-paused", "vk-longpoll-38-recovered", "vk-pause",
-            "failure", "recovered-uncertain", "updates",
+            "failure", "recovered-uncertain", "updates", "queue-stalled", "queue-recovered",
         }:
             try:
                 import importlib.util
@@ -92,7 +93,19 @@ class Bridge:
                         raise RuntimeError("Unsupported local event client")
                     self._htpc_event_client = module
                 # Local SQLite only, bounded busy wait; no socket/network in app txn.
-                module.televk_notice(key)
+                prefix = key.split(":", 1)[0]
+                if prefix in {"queue-stalled", "queue-recovered"}:
+                    bad = prefix == "queue-stalled"
+                    module.emit(
+                        "televk", prefix + ":" + hashlib.sha256(key.encode()).hexdigest()[:24],
+                        "QUEUE_STALL" if bad else "QUEUE_RECOVERED", "high" if bad else "low",
+                        int(bad),
+                        ("TeleVK: delivery queue degraded; inspect /status and /dlq. "
+                         "No uncertain jobs were replayed."
+                         if bad else "TeleVK: delivery queue recovered; inspect /status."),
+                    )
+                else:
+                    module.televk_notice(key)
             except Exception as exc:
                 LOG.warning("Operational outbox unavailable (%s); original Telegram notice retained", type(exc).__name__)
 
@@ -446,6 +459,7 @@ class Bridge:
             result = (f"TeleVK {__version__}; uptime {int(time.time() - self.started)}s\n" + self.s.status()
                       + f"\nVK paused: {self.s.get('vk_paused') or 'no'}"
                       + f"\nVK last success: {self.age('vk_last_ok')}\nTG last success: {self.age('tg_last_ok')}"
+                      + f"\nVK→TG last delivered: {self.age('vk_tg_last_delivered')}"
                       + f"\nVK last error: {self.s.get('vk_last_error', 'none')}\nDatabase: {self.s.path.stat().st_size // 1024**2} MiB")
         elif cmd == "/chats":
             offset = int(args[0]) if args else 0
@@ -526,6 +540,10 @@ class Bridge:
             if not args:
                 raise Permanent("/retry_dlq ID [force]; массовый повтор отключён")
             result = self.s.retry(int(args[0]), len(args) > 1 and args[1] == "force")
+        elif cmd == "/dismiss_dlq":
+            if len(args) != 1:
+                raise Permanent("/dismiss_dlq ID — одно задание без повторной отправки")
+            result = self.s.dismiss_job(int(args[0]))
         elif cmd == "/clear_dlq":
             if args:
                 raise Permanent("/clear_dlq не принимает аргументы")
@@ -742,6 +760,30 @@ class Bridge:
             job["id"], job["kind"], state, error_type, state == "uncertain",
         )
 
+    def check_queue_health(self) -> None:
+        h = self.s.queue_health()
+        prior = bool(self.s.get("queue_degraded", False))
+        if h["degraded"] == prior:
+            return
+        with self.s.tx():
+            self.s.set("queue_degraded", h["degraded"])
+            if h["degraded"]:
+                LOG.warning(
+                    "event=queue_degraded live_pending=%s live_age_s=%s stale_running=%s held_outbound=%s held_age_s=%s",
+                    h["live_pending"], h["live_age_s"], h["stale_running"], h["held_outbound"], h["held_age_s"],
+                )
+                self.notify(
+                    "queue-stalled:" + str(time.time_ns()),
+                    "⚠ TeleVK: задержка очереди более 15 минут. "
+                    f"VK→TG pending: {h['live_pending']}; stale running: {h['stale_running']}; "
+                    f"VK outbound held: {h['held_outbound']}. "
+                    "Проверь /status и /dlq. Автоповтора uncertain нет.",
+                )
+            else:
+                LOG.info("event=queue_recovered")
+                self.notify("queue-recovered:" + str(time.time_ns()),
+                            "✓ TeleVK: состояние очереди восстановлено. Проверь /status.")
+
     async def heartbeat(self) -> None:
         while not self.stop.is_set():
             notify_systemd("WATCHDOG=1\nSTATUS=TeleVK event loop responsive")
@@ -764,7 +806,10 @@ class Bridge:
                     if report["important"] and fingerprint != self.s.get("updates_notified"):
                         self.notify("updates:" + fingerprint, report["text"])
                         self.s.set("updates_notified", fingerprint)
-            notify_systemd("WATCHDOG=1\nSTATUS=Bridge active; " + self.s.status().replace("\n", "; "))
+            self.check_queue_health()
+            health = self.s.queue_health()
+            label = "Bridge DEGRADED; " if health["degraded"] else "Bridge active; "
+            notify_systemd("WATCHDOG=1\nSTATUS=" + label + self.s.status().replace("\n", "; "))
             await asyncio.sleep(15)
 
     async def run(self) -> None:

@@ -1,2 +1,2 @@
 """TeleVK: a private, single-owner VK ↔ Telegram bridge."""
-__version__ = "0.1.4"
+__version__ = "0.1.5"

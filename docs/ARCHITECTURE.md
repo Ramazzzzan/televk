@@ -32,7 +32,7 @@ Telegram getUpdates(offset)
 
 ## Очерёдность
 
-Внутри конкретного peer и lane поддерживается порядок постановки: старое pending/running/uncertain препятствует обгону в той же lane. Для текста и файлов используются разные lane: независимость текста от медиа намеренная, поэтому общего тотального порядка всех частей сообщения нет. Разные диалоги обрабатываются параллельно. `dead` не блокирует следующие сообщения; проблемную часть видно отдельно.
+Внутри конкретного peer и lane поддерживается порядок постановки: старые pending/running препятствуют обгону в той же lane. С 0.1.5 uncertain по VK→Telegram (`tg_text`/`tg_file`) изолируется в DLQ и не удерживает следующие сообщения, а uncertain по Telegram→VK (`vk_send`) сохраняет консервативную блокировку до решения владельца. Ручной повтор старой Telegram-отправки может нарушить хронологию или создать дубликат. Для текста и файлов используются разные lane: независимость текста от медиа намеренная, поэтому общего тотального порядка всех частей сообщения нет. Разные диалоги обрабатываются параллельно. `dead` не блокирует следующие сообщения; проблемную часть видно отдельно.
 
 Живые сообщения приоритетнее исторических. Исходящие команды и ответы имеют повышенный приоритет. Все Telegram-темы делят один rate limiter; серверный `retry_after` откладывает другие отправки тоже. После уже начатого ожидания limiter команда может ждать своего разрешённого слота; абсолютная мгновенность административных команд не обещается.
 
@@ -71,7 +71,7 @@ Upload URL принимаются только из ответа авториз�
 Нет отдельной команды «подтвердить uncertain доставленным и ввести правильный remote ID». Неопределённый результат без повтора требует ручной диагностики базы при остановленном сервисе. Не заявляется, что это полнофункциональная production-платформа с завершённым управлением всеми отказами. Текущая версия предназначена для проверенного запуска на одном аккаунте после приёмочных тестов.
 
 
-## Queue state machine and recovery (0.1.4)
+## Queue state machine and recovery (0.1.5)
 
 `effect` is a durable **in-flight crash marker**, not a permanent proof of delivery.
 A running job has `effect=0` before external effect is possible, and `effect=1`
@@ -88,6 +88,11 @@ authoritative. The retry operation is explicitly manual: only `dead` and
 strictly exactly-once system, because Telegram and VK can accept an effect and
 lose the response. VK `messages.send` uses a persistent `random_id` to reduce
 repeated sends, but it does not justify unattended retry of uncertain work.
+
+The per-job `/dismiss_dlq ID` suppresses a reviewed dead/uncertain without replay.
+A 15-minute passive monitor reports delayed live jobs, stale running or held VK
+outbound; it never restarts workers or resends uncertain jobs. Queue-health
+transitions are persisted, with Telegram and optional local htpc-events notices.
 
 Recovery is idempotent and returns counts for logging. All transitions are
 tracked with `event=job_transition` / `event=queue_recovery` log records that

@@ -199,7 +199,8 @@ class Store:
             row = self.db.execute("""SELECT j.* FROM jobs j WHERE j.state='pending' AND j.next_at<=?
               AND NOT (j.lane LIKE 'archive_%' AND EXISTS(SELECT 1 FROM routes r WHERE r.peer=j.peer AND r.muted=1))
               AND NOT EXISTS(SELECT 1 FROM jobs older WHERE older.peer=j.peer AND older.lane=j.lane
-                AND older.id<j.id AND older.state IN ('pending','running','uncertain'))
+                AND older.id<j.id AND (older.state IN ('pending','running')
+                    OR (older.state='uncertain' AND j.kind NOT IN ('tg_text','tg_file'))))
               ORDER BY j.priority,j.id LIMIT 1""", (time.time(),)).fetchone()
             if row:
                 self.db.execute("UPDATE jobs SET state='running',tries=tries+1,updated=? WHERE id=?", (time.time(), row["id"]))
@@ -224,6 +225,8 @@ class Store:
                 jid, row["kind"], row["state"], state,
                 bool(row["effect"] or state == "uncertain"),
             )
+            if state == "done" and row["kind"] in ("tg_text", "tg_file"):
+                self.set("vk_tg_last_delivered", time.time())
 
     def link(self, tg: int, peer: int, mid: int, cmid: int, incoming: bool = False) -> None:
         self.db.execute("INSERT INTO links VALUES(?,?,?,?,?,?) ON CONFLICT(tg) DO UPDATE SET mid=excluded.mid,cmid=excluded.cmid", (tg, peer, mid, cmid, int(incoming), time.time()))
@@ -260,6 +263,19 @@ class Store:
         )
         return "Retry scheduled; already-delivered parts are not replayed."
 
+    def dismiss_job(self, jid: int) -> str:
+        """Dismiss a single verified dead/uncertain job without a network send."""
+        with self.tx():
+            row = self.db.execute("SELECT kind,state FROM jobs WHERE id=?", (jid,)).fetchone()
+            if not row or row["state"] not in {"dead", "uncertain"}:
+                raise Permanent("Only dead/uncertain jobs can be dismissed")
+            self.db.execute("UPDATE jobs SET state='suppressed',effect=0,updated=? WHERE id=?", (time.time(), jid))
+        LOG.warning(
+            "event=job_transition job_id=%s kind=%s from_state=%s to_state=suppressed reason=manual_dismiss external_effect_possible=false",
+            jid, row["kind"], row["state"],
+        )
+        return f"Job #{jid} dismissed without replay; audit/dedup retained until cleanup."
+
     def clear_dlq(self) -> int:
         # Dismiss DLQ jobs but retain audit rows until normal cleanup.
         with self.tx():
@@ -274,6 +290,34 @@ class Store:
         LOG.info("event=dlq_clear dismissed=%s reason=operator_command", count)
         return int(count)
 
+    def queue_health(self, max_delay: int = 900) -> dict:
+        """Read-only queue health snapshot; never retries or suppresses work."""
+        now = time.time()
+        live = self.db.execute(
+            "SELECT COUNT(*),MIN(created) FROM jobs WHERE state='pending' "
+            "AND kind IN ('tg_text','tg_file') AND lane IN ('live_text','live_media')"
+        ).fetchone()
+        running = self.db.execute("SELECT COUNT(*),MIN(updated) FROM jobs WHERE state='running'").fetchone()
+        held = self.db.execute("""
+            SELECT COUNT(*),MIN(j.created) FROM jobs j
+            WHERE j.state='pending' AND j.kind='vk_send' AND EXISTS (
+                SELECT 1 FROM jobs older WHERE older.peer=j.peer AND older.lane=j.lane
+                AND older.id<j.id AND older.state='uncertain'
+            )
+        """).fetchone()
+        def age(value):
+            return max(0, int(now - value)) if value is not None else 0
+        live_age, running_age, held_age = age(live[1]), age(running[1]), age(held[1])
+        stale = self.db.execute("SELECT COUNT(*) FROM jobs WHERE state='running' AND updated<?",
+                                (now - max_delay,)).fetchone()[0]
+        return {
+            "live_pending": int(live[0]), "live_age_s": live_age,
+            "running": int(running[0]), "running_age_s": running_age,
+            "stale_running": int(stale), "held_outbound": int(held[0]),
+            "held_age_s": held_age,
+            "degraded": bool(live_age >= max_delay or stale or held_age >= max_delay),
+        }
+
     def backlog(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','running')").fetchone()[0] + self.db.execute("SELECT COUNT(*) FROM inbox WHERE processed=0").fetchone()[0]
 
@@ -281,7 +325,12 @@ class Store:
         counts = ", ".join(f"{r[0]}={r[1]}" for r in self.db.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state"))
         oldest = self.db.execute("SELECT MIN(created) FROM jobs WHERE state IN ('pending','running')").fetchone()[0]
         age = int(time.time() - oldest) if oldest else 0
-        return f"Jobs: {counts or 'none'}\nBacklog: {self.backlog()}\nOldest queued: {age}s"
+        h = self.queue_health()
+        return (f"Jobs: {counts or 'none'}\nBacklog: {self.backlog()}\nOldest queued: {age}s"
+                f"\nLive pending: {h['live_pending']} (oldest {h['live_age_s']}s)"
+                f"\nVK outbound held by uncertain: {h['held_outbound']}"
+                f"\nRunning overdue (15m): {h['stale_running']}"
+                f"\nQueue degraded: {'yes' if h['degraded'] else 'no'}")
 
     def cleanup(self, days: int) -> None:
         cutoff = time.time() - days * 86400
