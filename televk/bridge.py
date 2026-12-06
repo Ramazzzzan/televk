@@ -71,43 +71,91 @@ class Bridge:
         for i, part in enumerate(split_text(text)):
             self.s.add_job(f"notice:{key}:{i}", "notice", {"text": part, "thread": thread, "reply_tg": reply_tg},
                            lane=f"notice:{key}", priority=priority)
-        # HTPC_APP_EVENTS_V1: selected operational signals, never command replies
-        # or chat text. Telegram context/actions stay unchanged during this pilot.
+        # HTPC_APP_EVENTS_V1: preserve contextual Telegram notices. Queue and
+        # DLQ health use a separate persistent snapshot path, including failed
+        # notice jobs themselves. Never enqueue a notice about a failed notice.
         if os.environ.get("HTPC_APP_EVENTS") == "1" and not reply_tg and key.split(":", 1)[0] in {
-            "vk-longpoll-38-paused", "vk-longpoll-38-recovered", "vk-pause",
-            "failure", "recovered-uncertain", "updates", "queue-stalled", "queue-recovered",
+            "vk-longpoll-38-paused", "vk-longpoll-38-recovered", "vk-pause", "updates",
         }:
             try:
-                import importlib.util
-                import stat
-                module = getattr(self, "_htpc_event_client", None)
-                if module is None:
-                    path = Path("/usr/local/libexec/htpc-app-events.py")
-                    st = path.lstat()
-                    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-                        raise RuntimeError("Unsafe local event client")
-                    spec = importlib.util.spec_from_file_location("_televk_htpc_events", path)
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    if module.VERSION != "1.1.0":
-                        raise RuntimeError("Unsupported local event client")
-                    self._htpc_event_client = module
-                # Local SQLite only, bounded busy wait; no socket/network in app txn.
-                prefix = key.split(":", 1)[0]
-                if prefix in {"queue-stalled", "queue-recovered"}:
-                    bad = prefix == "queue-stalled"
-                    module.emit(
-                        "televk", prefix + ":" + hashlib.sha256(key.encode()).hexdigest()[:24],
-                        "QUEUE_STALL" if bad else "QUEUE_RECOVERED", "high" if bad else "low",
-                        int(bad),
-                        ("TeleVK: delivery queue degraded; inspect /status and /dlq. "
-                         "No uncertain jobs were replayed."
-                         if bad else "TeleVK: delivery queue recovered; inspect /status."),
-                    )
-                else:
-                    module.televk_notice(key)
+                self.operational_client().televk_notice(key)
             except Exception as exc:
                 LOG.warning("Operational outbox unavailable (%s); original Telegram notice retained", type(exc).__name__)
+
+    def operational_client(self):
+        import importlib.util
+        import stat
+        module = getattr(self, "_htpc_event_client", None)
+        if module is None:
+            path = Path("/usr/local/libexec/htpc-app-events.py")
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                raise RuntimeError("Unsafe local event client")
+            spec = importlib.util.spec_from_file_location("_televk_htpc_events", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            if module.VERSION != "1.1.0":
+                raise RuntimeError("Unsupported local event client")
+            self._htpc_event_client = module
+        return module
+
+    def sync_operational_snapshot(self, kind, value, baseline):
+        # Called outside business transactions. Persist a bounded intent FIRST,
+        # then submit to the separate local SQLite outbox with a stable key.
+        # A crash/lost local acknowledgement retries the same envelope.
+        meta = "htpc_health_v2:" + kind
+        record = self.s.get(meta, {"last": baseline})
+        pending = record.get("pending")
+        if pending is None:
+            if value == record["last"]:
+                return
+            pending = {"key": kind + ":" + os.urandom(16).hex(), "value": value}
+            record["pending"] = pending
+            self.s.set(meta, record)
+        current = pending["value"]
+        if kind == "queue":
+            bad = bool(current)
+            code = "QUEUE_STALL" if bad else "QUEUE_RECOVERED"
+            priority = "high" if bad else "low"
+            message = ("TeleVK: delivery queue degraded; inspect /status and /dlq. "
+                       "No uncertain jobs were replayed." if bad else
+                       "TeleVK: delivery queue recovered; inspect /status.")
+        else:
+            dead, uncertain, notices = current
+            bad = bool(dead or uncertain)
+            code = "DLQ" if bad else "DLQ_CLEARED"
+            priority = "high" if uncertain else "normal" if bad else "low"
+            message = (f"TeleVK: DLQ dead={dead}, uncertain={uncertain}, "
+                       f"including failed Telegram notices={notices}. "
+                       "Inspect /dlq; uncertain jobs are NOT replayed automatically."
+                       if bad else "TeleVK: DLQ cleared. No automatic replay was requested.")
+        try:
+            event_id = self.operational_client().emit("televk", pending["key"], code,
+                                                      priority, int(bad), message)
+            if not isinstance(event_id, str) or len(event_id) != 64:
+                raise RuntimeError("No durable outbox acknowledgement")
+        except Exception as exc:
+            LOG.warning("Operational health outbox unavailable (%s); %s intent retained",
+                        type(exc).__name__, kind)
+            return
+        self.s.set(meta, {"last": current})
+
+    def sync_operational_health(self):
+        if os.environ.get("HTPC_APP_EVENTS") != "1":
+            return
+        self.sync_operational_snapshot("queue", bool(self.s.queue_health()["degraded"]), False)
+        row = self.s.db.execute("""
+            SELECT COALESCE(SUM(state='dead'),0), COALESCE(SUM(state='uncertain'),0),
+                   COALESCE(SUM(kind='notice'),0)
+            FROM jobs WHERE state IN ('dead','uncertain')
+        """).fetchone()
+        self.sync_operational_snapshot("dlq", list(row), [0, 0, 0])
+
+    async def operational_health_loop(self):
+        # No upstream API or update-check dependency. Only local SQLite I/O.
+        while not self.stop.is_set():
+            self.sync_operational_health()
+            await asyncio.sleep(15)
 
     def capacity(self, *, queue: bool = True) -> None:
         disk_check(self.c.state, self.c.MIN_FREE_MB * 1024**2)
@@ -831,7 +879,8 @@ class Bridge:
             self.notify("recovered-uncertain:" + str(time.time_ns()), "После перезапуска есть неопределённые отправки: /dlq. Автоматически они не повторяются.")
         tasks = [asyncio.create_task(coro, name=name) for coro, name in
                  ((self.poll_vk(), "vk-poll"), (self.poll_tg(), "tg-poll"), (self.plan_inbox(), "inbox"),
-                  (self.import_loop(), "history"), (self.maintenance(), "maintenance"), (self.heartbeat(), "watchdog"))]
+                  (self.import_loop(), "history"), (self.maintenance(), "maintenance"), (self.heartbeat(), "watchdog"),
+                  (self.operational_health_loop(), "operational-health"))]
         tasks += [asyncio.create_task(self.worker(), name=f"worker-{i}") for i in range(self.c.WORKERS)]
         stop_task = asyncio.create_task(self.stop.wait())
         notify_systemd("READY=1\nSTATUS=TeleVK running")
